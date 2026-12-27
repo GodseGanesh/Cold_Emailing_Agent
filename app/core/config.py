@@ -5,7 +5,7 @@ from functools import lru_cache
 from pathlib import Path
 from urllib.parse import quote_plus
 
-from pydantic import Field, model_validator
+from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from app.core.enums import SendMode
@@ -50,6 +50,21 @@ class Settings(BaseSettings):
     # Scheduler
     scheduler_enabled: bool = False
     scheduler_interval_minutes: int = Field(20, ge=1)
+
+    # LinkedIn (use a throwaway account; never commit .env)
+    linkedin_email: str | None = None
+    linkedin_password: SecretStr | None = None
+    linkedin_profile_dir: Path = Path("data/linkedin_profile")
+    linkedin_search_yaml: Path = Path("docs/linkedin/search.yaml")
+    linkedin_headless: bool = False
+    linkedin_delay_seconds: float = Field(5, ge=2)
+    linkedin_manual_wait_seconds: int = Field(180, ge=30)
+    chrome_devtools_mcp_package: str = "chrome-devtools-mcp@1.16.0"
+
+    # Data source and Gmail
+    leads_excel: Path = Path("data/contacts.xlsx")
+    gmail_credentials_file: Path = Path("credentials.json")
+    gmail_token_file: Path = Path("token.json")
 
     # Files (relative paths are resolved against the project root)
     resume_yaml: Path = Path("docs/resume/resume.yaml")

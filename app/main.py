@@ -6,9 +6,11 @@ import uuid
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
+from fastapi.responses import FileResponse
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 
-from app.api.routes import contacts, health, pipeline
-from app.core.config import get_settings
+from app.api.routes import contacts, health, leads, pipeline
+from app.core.config import BASE_DIR, get_settings
 from app.core.logging import setup_logging
 from app.db.init_db import init_db
 from app.scheduler.scheduler import start_scheduler, stop_scheduler
@@ -53,3 +55,12 @@ async def request_logger(request: Request, call_next):
 app.include_router(health.router)
 app.include_router(contacts.router)
 app.include_router(pipeline.router)
+app.include_router(leads.router)
+# The API has no login: only answer requests addressed to this machine.
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "testserver"])
+
+
+@app.get("/", include_in_schema=False)
+def ui() -> FileResponse:
+    return FileResponse(BASE_DIR / "app" / "ui" / "index.html")
+

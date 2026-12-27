@@ -1,0 +1,203 @@
+"""LinkedIn access through the Chrome DevTools MCP server.
+
+Code (not an LLM) chooses every browser action, so credentials never reach a model and
+text inside a post cannot steer the browser. CAPTCHAs / checkpoints are NOT bypassed:
+you solve them by hand in the visible window.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import re
+import shutil
+import sys
+import threading
+from urllib.parse import quote, urlsplit
+
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+
+from app.core.config import get_settings
+
+log = logging.getLogger(__name__)
+_browser_lock = threading.Lock()  # one Chrome profile = one run at a time
+
+_STATE_JS = """() => ({path: location.pathname,
+  hasNav: !!document.querySelector('#global-nav, header nav, a[href*="/feed/"]')})"""
+
+_LOGIN_JS = """() => {
+  const set = (el, v) => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, v);
+    el.dispatchEvent(new Event('input', {bubbles: true}));
+  };
+  const visible = s => [...document.querySelectorAll(s)].find(e => e.offsetParent);
+  const u = visible('#username, input[autocomplete^="username"], input[type="email"]');
+  const p = visible('#password, input[type="password"]');
+  if (!u || !p) return {ok: false};
+  set(u, %s); set(p, %s);
+  const b = visible('button[type="submit"]') ||
+    [...document.querySelectorAll('button')].find(e => /^sign in$/i.test(e.innerText.trim()));
+  if (b) b.click();
+  return {ok: !!b};
+}"""
+
+_POSTS_JS = """() => {
+  document.querySelectorAll('button').forEach(b => {
+    if (/^(…\\s*)?(see )?more$/i.test(b.innerText.trim())) b.click();
+  });
+  let nodes = [...document.querySelectorAll('[data-urn^="urn:li:activity"], .feed-shared-update-v2')];
+  if (!nodes.length) nodes = [...document.querySelectorAll('main [role="listitem"]')];
+  nodes = nodes.filter(n => !nodes.some(o => o !== n && o.contains(n)));
+  return nodes.map(n => ({
+    urn: n.getAttribute('data-urn') || (n.querySelector('[data-urn]')?.getAttribute('data-urn')) || '',
+    text: n.innerText,
+    links: [...n.querySelectorAll('a[href]')].map(a => a.href)
+  }));
+}"""
+
+_SINGLE_FALLBACK_JS = """() => {
+  const m = document.querySelector('main') || document.body;
+  return [{urn: '', text: m.innerText, links: [...m.querySelectorAll('a[href]')].map(a => a.href)}];
+}"""
+
+_SCROLL_JS = """() => {
+  window.scrollTo(0, document.body.scrollHeight);
+  const m = document.querySelector('main'); if (m) m.scrollTop = m.scrollHeight;
+  [...document.querySelectorAll('button')]
+    .find(b => /show more results|load more/i.test(b.innerText))?.click();
+  return true;
+}"""
+
+
+class LinkedInError(RuntimeError):
+    pass
+
+
+def validate_post_url(url: str) -> str:
+    """Only real LinkedIn post URLs may be opened."""
+    p = urlsplit((url or "").strip())
+    host = (p.hostname or "").lower()
+    if p.scheme != "https" or not (host == "linkedin.com" or host.endswith(".linkedin.com")):
+        raise LinkedInError("Only https://www.linkedin.com post links are accepted")
+    if not p.path.startswith(("/posts/", "/feed/update/")):
+        raise LinkedInError("That is not a LinkedIn post link (/posts/... or /feed/update/...)")
+    return url.strip()
+
+
+def search_url(query: str, date_posted: str, sort_by: str) -> str:
+    return ("https://www.linkedin.com/search/results/content/"
+            f"?keywords={quote(query)}&datePosted=%22{date_posted}%22&sortBy=%22{sort_by}%22")
+
+
+class Browser:
+    def __init__(self, session: ClientSession):
+        self.session = session
+        self.page_id = 1
+
+    async def _call(self, tool: str, args: dict) -> str:
+        res = await self.session.call_tool(tool, args)
+        text = "\n".join(getattr(c, "text", "") for c in res.content)
+        if res.is_error:
+            raise LinkedInError(f"{tool} failed: {text[:300]}")
+        return text
+
+    async def select_page(self) -> None:
+        m = re.search(r"^(\d+):.*\[selected\]", await self._call("list_pages", {}), re.M)
+        if m:
+            self.page_id = int(m.group(1))
+
+    async def js(self, function: str):
+        out = await self._call("evaluate_script", {"pageId": self.page_id, "function": function})
+        m = re.search(r"```json\s*(.*?)\s*```", out, re.S)
+        if not m:
+            raise LinkedInError("Unexpected reply from the browser")
+        return json.loads(m.group(1))
+
+    async def goto(self, url: str) -> None:
+        await self._call("navigate_page", {"pageId": self.page_id, "type": "url", "url": url})
+        await asyncio.sleep(get_settings().linkedin_delay_seconds)
+
+    async def logged_in(self) -> bool:
+        st = await self.js(_STATE_JS)
+        blocked = st["path"].startswith(("/login", "/authwall", "/checkpoint", "/uas", "/signup"))
+        return st["hasNav"] and not blocked and st["path"] != "/"
+
+    async def ensure_login(self) -> None:
+        s = get_settings()
+        await self.goto("https://www.linkedin.com/feed/")
+        if await self.logged_in():
+            return
+        if s.linkedin_email and s.linkedin_password:
+            await self.goto("https://www.linkedin.com/login")
+            await self.js(_LOGIN_JS % (json.dumps(s.linkedin_email),
+                                       json.dumps(s.linkedin_password.get_secret_value())))
+        log.warning("Waiting up to %ss for login (solve any check in the browser window)",
+                    s.linkedin_manual_wait_seconds)
+        for _ in range(s.linkedin_manual_wait_seconds // 5):
+            await asyncio.sleep(5)
+            if await self.logged_in():
+                return
+        raise LinkedInError("Not logged in. Check LINKEDIN_EMAIL / LINKEDIN_PASSWORD or log in by hand")
+
+    async def search(self, url: str, limit: int) -> list[dict]:
+        await self.goto(url)
+        found: dict[str, dict] = {}
+        stale = 0
+        while len(found) < limit and stale < 3:
+            before = len(found)
+            for post in await self.js(_POSTS_JS):
+                found[post["urn"] or post["text"][:200]] = post
+            stale = stale + 1 if len(found) == before else 0
+            await self.js(_SCROLL_JS)
+            await asyncio.sleep(get_settings().linkedin_delay_seconds)
+        return list(found.values())[:limit]
+
+    async def single_post(self, url: str) -> dict:
+        await self.goto(validate_post_url(url))
+        await self.js(_POSTS_JS)  # expands "see more"
+        await asyncio.sleep(1)
+        posts = await self.js(_POSTS_JS) or await self.js(_SINGLE_FALLBACK_JS)
+        return posts[0]
+
+
+def _server_params() -> StdioServerParameters:
+    s = get_settings()
+    npx = shutil.which("npx")
+    if not npx:
+        raise LinkedInError("npx not found. Install Node.js 22 or newer")
+    profile = s.resolve(s.linkedin_profile_dir)
+    profile.mkdir(parents=True, exist_ok=True)
+    args = ["-y", s.chrome_devtools_mcp_package, "--no-usage-statistics",
+            "--no-performance-crux", f"--userDataDir={profile}"]
+    if s.linkedin_headless:
+        args.append("--headless")
+    return StdioServerParameters(command=npx, args=args)
+
+
+def run_in_browser(task):
+    """Run `await task(browser)` in a logged-in session. Blocking; call from a worker thread."""
+    async def main():
+        error = result = None
+        async with stdio_client(_server_params()) as (read, write):
+            async with ClientSession(read, write) as session:
+                await session.initialize()
+                browser = Browser(session)
+                try:
+                    await browser.select_page()
+                    await browser.ensure_login()
+                    result = await task(browser)
+                except Exception as exc:  # raise outside the MCP task group
+                    error = exc
+        if error:
+            raise error
+        return result
+
+    if not _browser_lock.acquire(blocking=False):
+        raise LinkedInError("The browser is busy with another run")
+    try:
+        factory = asyncio.ProactorEventLoop if sys.platform == "win32" else None
+        with asyncio.Runner(loop_factory=factory) as runner:
+            return runner.run(main())
+    finally:
+        _browser_lock.release()

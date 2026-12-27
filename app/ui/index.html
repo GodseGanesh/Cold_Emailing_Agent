@@ -1,0 +1,108 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cold Email Agent</title>
+<style>
+:root{color-scheme:light dark}
+body{font:15px system-ui,sans-serif;max-width:760px;margin:24px auto;padding:0 14px}
+section{border:1px solid #8886;border-radius:8px;padding:14px;margin-bottom:16px}
+h2{font-size:17px;margin:0 0 8px}
+input,textarea{width:100%;box-sizing:border-box;padding:7px;margin:3px 0;font:inherit}
+textarea{min-height:90px}
+button{padding:7px 14px;margin:4px 6px 4px 0;cursor:pointer}
+pre{white-space:pre-wrap;border:1px solid #8886;border-radius:8px;padding:10px;min-height:20px}
+</style>
+</head>
+<body>
+<h1>Cold Email Agent</h1>
+<pre id="out">Ready.</pre>
+
+<section><h2>1. Paste a LinkedIn post or link</h2>
+<input id="url" placeholder="https://www.linkedin.com/posts/...">
+<textarea id="text" placeholder="...or paste the full post here"></textarea>
+<button id="extract">Extract</button></section>
+
+<section><h2>2. Review and save (or type manually)</h2>
+<input id="email" placeholder="Email">
+<input id="company" placeholder="Company">
+<input id="role" placeholder="Role">
+<input id="recruiter_name" placeholder="Recruiter name (optional)">
+<textarea id="jd" placeholder="Job description"></textarea>
+<button id="save">Save</button></section>
+
+<section><h2>3. Search LinkedIn</h2>
+<input id="roles" placeholder="Roles, comma separated (blank = search.yaml)">
+<input id="skills" placeholder="Extra skills, comma separated">
+<input id="locations" placeholder="Locations, comma separated">
+<input id="max_years" type="number" min="0" placeholder="Max years of experience required">
+<input id="max_posts" type="number" min="1" max="100" value="30">
+<button id="search">Start search</button></section>
+
+<section><h2>4. Email agent</h2>
+<button id="import">Import Excel rows</button>
+<button id="list">Show pending contacts</button>
+<button id="draft">Process next contact</button></section>
+
+<script>
+const $ = id => document.getElementById(id);
+const show = v => $('out').textContent = typeof v === 'string' ? v : JSON.stringify(v, null, 2);
+const csv = id => $(id).value.split(',').map(s => s.trim()).filter(Boolean);
+const FIELDS = ['email', 'company', 'role', 'recruiter_name', 'jd'];
+let source = 'manual', postUrl = '';
+
+async function api(path, body) {
+  const res = await fetch(path, body === undefined ? {} :
+    {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(typeof data.detail === 'string' ? data.detail : JSON.stringify(data.detail || res.status));
+  return data;
+}
+function on(id, fn) {
+  $(id).onclick = async () => {
+    $(id).disabled = true; show('Working...');
+    try { await fn(); } catch (e) { show('Error: ' + e.message); }
+    $(id).disabled = false;
+  };
+}
+on('extract', async () => {
+  const lead = await api('/leads/extract', {url: $('url').value, text: $('text').value});
+  $('email').value = lead.emails[0] || '';
+  $('company').value = lead.company;
+  $('role').value = lead.matched_role;
+  $('recruiter_name').value = lead.recruiter_name;
+  $('jd').value = lead.jd;
+  source = lead.source; postUrl = lead.post_url;
+  show(lead.warnings.length ? 'Check before saving: ' + lead.warnings.join('; ') : 'Extracted. Check and save.');
+});
+on('save', async () => {
+  const body = {source, post_url: postUrl};
+  FIELDS.forEach(f => body[f] = $(f).value.trim());
+  const r = await api('/leads/save', body);
+  show(r);
+  if (r.status === 'saved') { FIELDS.forEach(f => $(f).value = ''); source = 'manual'; postUrl = ''; }
+});
+on('search', async () => {
+  await api('/leads/search', {roles: csv('roles'), skills: csv('skills'), locations: csv('locations'),
+    max_years: $('max_years').value === '' ? null : Number($('max_years').value),
+    max_posts: Number($('max_posts').value) || 30});
+  let st;
+  do {
+    show('Searching... keep the Chrome window open.');
+    await new Promise(r => setTimeout(r, 4000));
+    st = await api('/leads/search/status');
+  } while (st.running);
+  show(st);
+});
+on('import', async () => show(await api('/leads/import-excel', {})));
+on('list', async () => show((await api('/contacts?status=pending&limit=500'))
+  .map(c => `${c.id}  ${c.email}  |  ${c.company}  |  ${c.role}`).join('\n') || 'No pending contacts'));
+on('draft', async () => {
+  const st = await api('/pipeline/status');
+  if (st.send_mode === 'send' && !confirm('SEND_MODE=send: this emails a real person now. Continue?'))
+    return show('Cancelled');
+  show(await api('/pipeline/run-once', {}));
+});
+</script>
+</body>
+</html>

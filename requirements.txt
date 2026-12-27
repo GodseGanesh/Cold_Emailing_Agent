@@ -25,6 +25,13 @@ pyyaml>=6.0
 openpyxl>=3.1      # Phase 1: Excel import
 tzdata             # timezone data (needed on Windows)
 
+# LinkedIn browser control (also needs Node.js 22+ and Chrome)
+mcp>=2.4,<3
+
+# Gmail
+google-api-python-client>=2.100
+google-auth-oauthlib>=1.2
+
 # Tests
 pytest>=8.0
 httpx>=0.27

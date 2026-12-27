@@ -128,7 +128,8 @@ def build_graph(session_factory: SessionFactory = session_scope, chain: Any | No
                 from app.services.gmail import gmail_client
 
                 pdf = settings.resolve(settings.resume_pdf)
-                gmail_ids = gmail_client.create_draft(
+                deliver = gmail_client.send_email if mode == SendMode.SEND else gmail_client.create_draft
+                gmail_ids = deliver(
                     to=c["email"], subject=r["subject"], body=r["body"], attachment=pdf
                 )
         except Exception as exc:
@@ -148,6 +149,9 @@ def build_graph(session_factory: SessionFactory = session_scope, chain: Any | No
             contact = db.get(Contact, c["id"])
             contact.status = ContactStatus.DRAFTED.value
             contact.drafted_at = datetime.now(timezone.utc)
+            if mode == SendMode.SEND:
+                contact.status = ContactStatus.SENT.value
+                contact.sent_at = contact.drafted_at
             contact.error = None
             db.flush()
             draft_id = draft.id

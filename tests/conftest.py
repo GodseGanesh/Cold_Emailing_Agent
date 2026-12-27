@@ -10,6 +10,9 @@ os.environ["SEND_MODE"] = "dry_run"
 os.environ["SCHEDULER_ENABLED"] = "false"
 os.environ["GROQ_API_KEY"] = ""
 os.environ["NVIDIA_API_KEY"] = ""
+os.environ["LEADS_EXCEL"] = str(_tmp / "contacts.xlsx")  # never touch the real data file
+os.environ["LINKEDIN_EMAIL"] = ""
+os.environ["LINKEDIN_PASSWORD"] = ""
 
 import pytest
 from langchain_core.runnables import RunnableLambda
