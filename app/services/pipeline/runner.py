@@ -10,19 +10,23 @@ from sqlalchemy import func, select
 
 from app.agents.graph import SessionFactory, build_graph
 from app.core.config import get_settings
-from app.core.enums import ContactStatus
+from app.core.enums import ContactStatus, SendMode
 from app.db.session import session_scope
 from app.models import Contact, EmailDraft
 
 log = logging.getLogger(__name__)
-_graph = None
+_graphs: dict[SendMode, Any] = {}
+# Compatibility hook for callers/tests that inject a single prebuilt graph.
+_graph: Any | None = None
 
 
-def _get_graph():
-    global _graph
-    if _graph is None:
-        _graph = build_graph()
-    return _graph
+def _get_graph(send_mode: SendMode | None = None):
+    if send_mode is None and _graph is not None:
+        return _graph
+    mode = send_mode or get_settings().send_mode
+    if mode not in _graphs:
+        _graphs[mode] = build_graph(send_mode=mode)
+    return _graphs[mode]
 
 
 def _tz() -> ZoneInfo:
@@ -47,6 +51,7 @@ def drafts_created_today(session_factory: SessionFactory = session_scope) -> int
 
 def run_once(
     *, force: bool = False, contact_id: int | None = None,
+    send_mode: SendMode | None = None,
     session_factory: SessionFactory = session_scope, graph: Any | None = None,
 ) -> dict:
     """Draft one email. `force` skips the business-hours check (manual API runs)."""
@@ -71,9 +76,16 @@ def run_once(
             ).first()
         if contact is None:
             return {"status": "idle", "reason": "no_pending_contacts"}
+        if contact.status != ContactStatus.PENDING.value:
+            return {
+                "status": "blocked",
+                "reason": "contact_not_pending",
+                "contact_id": contact.id,
+                "contact_status": contact.status,
+            }
         cid = contact.id
 
-    result = (graph or _get_graph()).invoke({"contact_id": cid})
+    result = (graph or _get_graph(send_mode)).invoke({"contact_id": cid})
     return {
         "status": result.get("outcome", "unknown"),
         "contact_id": cid,

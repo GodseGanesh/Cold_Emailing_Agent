@@ -86,8 +86,28 @@ def _upsert_record(
     record.query = lead.query or None
     record.raw_text = lead.raw_text or lead.jd or None
     record.raw_links = lead.raw_links or None
-    if not terminal_record and not (preserve_existing_data and record.extracted_data is not None):
-        record.extracted_data = lead.model_dump(mode="json")
+    record.contact_info_text = lead.contact_info_text or None
+    has_structured_data = bool(record.company or record.matched_role or record.emails)
+    preserve_payload = terminal_record or (preserve_existing_data and has_structured_data)
+    if not preserve_payload:
+        record.author_name = lead.author_name or None
+        record.author_profile_url = lead.author_profile_url or None
+        record.author_headline = lead.author_headline or None
+        record.recruiter_name = lead.recruiter_name or None
+        record.company = lead.company or None
+        record.company_source = lead.company_source or None
+        record.matched_role = lead.matched_role or None
+        record.location = lead.location or None
+        record.emails = lead.emails or None
+        record.contact_links = lead.contact_links or None
+        record.jd = lead.jd or None
+        record.needs_review = lead.needs_review
+        record.exp_min = lead.exp_min
+        record.exp_max = lead.exp_max
+        record.skill_matches = lead.skill_matches or None
+        record.match_score = lead.match_score
+        record.warnings = lead.warnings or None
+        record.scraped_at = lead.scraped_at
     if not terminal_record:
         record.skip_reason = skip_reason
         record.status = status

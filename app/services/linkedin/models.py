@@ -51,6 +51,7 @@ class Lead(BaseModel):
     contact_links: list[str] = Field(default_factory=list)
     raw_text: str = ""
     raw_links: list[str] = Field(default_factory=list)
+    contact_info_text: str = ""
     jd: str = ""
     needs_review: bool = False        # company missing/low-confidence
     source: str = "linkedin_search"   # linkedin_search | linkedin_post_url | linkedin_post_paste | manual

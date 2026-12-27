@@ -38,8 +38,10 @@ MAX_ATTEMPTS = 2
 SessionFactory = Callable[[], AbstractContextManager[Session]]
 
 
-def build_graph(session_factory: SessionFactory = session_scope, chain: Any | None = None):
+def build_graph(session_factory: SessionFactory = session_scope, chain: Any | None = None,
+                send_mode: SendMode | None = None):
     settings = get_settings()
+    run_mode = send_mode or settings.send_mode
     resume = load_resume()
     templates = load_templates()
     _chain: dict[str, Any] = {"c": chain}
@@ -119,7 +121,7 @@ def build_graph(session_factory: SessionFactory = session_scope, chain: Any | No
 
     def save_draft(state: DraftState) -> DraftState:
         c, r, slots = state["contact"], state["rendered"], state["slots"]
-        mode = settings.send_mode
+        mode = run_mode
         gmail_ids: dict = {}
         try:
             if mode == SendMode.DRY_RUN:

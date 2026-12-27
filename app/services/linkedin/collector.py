@@ -10,7 +10,7 @@ from app.core.config import get_settings
 from app.services.ingestion.store import record_skipped_post, save_lead
 from app.services.linkedin import parser
 from app.services.linkedin.browser import run_in_browser, search_url
-from app.services.linkedin.extractor import resume_skills
+from app.services.linkedin.extractor import lead_from_raw, resume_skills
 from app.services.linkedin.models import RoleSpec, SearchConfig
 
 log = logging.getLogger(__name__)
@@ -73,6 +73,36 @@ def collect(cfg: SearchConfig, max_posts: int) -> dict:
                     counts["seen"] += 1
                     post_ref = raw.get("urn") or (raw.get("text") or "")[:80]
                     try:
+                        post_url, _ = parser.pick_links(raw.get("urn", ""), raw.get("links") or [])
+                        if post_url:
+                            try:
+                                detailed = await browser.single_post(post_url, capture_screenshot=False)
+                                if len(detailed.get("text") or "") > len(raw.get("text") or ""):
+                                    raw["text"] = detailed["text"]
+                                raw["links"] = list(dict.fromkeys(
+                                    [*(raw.get("links") or []), *(detailed.get("links") or [])]
+                                ))
+                                raw["urn"] = detailed.get("urn") or raw.get("urn", "")
+                            except Exception as exc:
+                                log.warning(
+                                    "Could not open full post ref=%s (%s); using search-card content: %s",
+                                    post_ref, type(exc).__name__, exc,
+                                )
+                        found_emails = parser.extract_emails(
+                            "\n".join([raw.get("text") or "", *(raw.get("links") or [])])
+                        )
+                        if not found_emails:
+                            _, author_url = parser.pick_links(raw.get("urn", ""), raw.get("links") or [])
+                            if author_url.startswith("https://www.linkedin.com/in/"):
+                                try:
+                                    info = await browser.profile_contact_info(author_url)
+                                    raw["contact_info_text"] = info.get("text") or ""
+                                    raw["links"] = list(raw.get("links") or []) + list(info.get("links") or [])
+                                except Exception as exc:
+                                    log.warning(
+                                        "Profile contact lookup failed ref=%s (%s): %s",
+                                        post_ref, type(exc).__name__, exc,
+                                    )
                         lead, reason = parser.build_lead(raw, query=query, role_phrases=role.phrases,
                                                          role_name=role.name, cfg=cfg, skills=skills)
                         if not lead:
@@ -84,6 +114,11 @@ def collect(cfg: SearchConfig, max_posts: int) -> dict:
                                 record_id, post_ref, reason,
                             )
                             continue
+                        filtered_role = lead.matched_role
+                        lead = lead_from_raw(
+                            raw, source="linkedin_search", query=query, role_hint=role.name
+                        )
+                        lead.matched_role = filtered_role or lead.matched_role
                         extracted_lead = lead.model_copy(deep=True)
                         if lead.needs_review:  # unsure company: never queue it for emailing
                             lead.company = ""

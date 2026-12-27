@@ -253,8 +253,11 @@ def build_lead(raw: dict, *, query: str, role_phrases: list[str], role_name: str
 
     post_url, author_url = pick_links(raw.get("urn", ""), raw.get("links") or [])
     contact_links = extract_contact_links(raw.get("links") or [])
-    emails = extract_emails("\n".join([body, *(raw.get("links") or [])]))
-    contact_mentioned = any(p.lower() in body.lower() for p in cfg.contact_phrases)
+    contact_info_text = raw.get("contact_info_text") or ""
+    emails = extract_emails("\n".join([body, contact_info_text, *(raw.get("links") or [])]))
+    contact_mentioned = any(
+        p.lower() in f"{body}\n{contact_info_text}".lower() for p in cfg.contact_phrases
+    )
     if cfg.require_contact_signal and not emails and not (
         contact_mentioned and (author_url or contact_links)
     ):
@@ -276,6 +279,7 @@ def build_lead(raw: dict, *, query: str, role_phrases: list[str], role_name: str
         contact_links=contact_links,
         raw_text=text,
         raw_links=list(raw.get("links") or []),
+        contact_info_text=contact_info_text,
         jd=body[:MAX_JD_CHARS],
         needs_review=source not in ("author_page", "headline"),
         exp_min=exp_min, exp_max=exp_max, skill_matches=matches, match_score=len(matches),

@@ -43,8 +43,17 @@ pre{white-space:pre-wrap;border:1px solid #8886;border-radius:8px;padding:10px;m
 
 <section><h2>4. Email agent</h2>
 <button id="import">Import Excel rows</button>
-<button id="list">Show pending contacts</button>
-<button id="draft">Process next contact</button></section>
+<button id="refresh_contacts">Load pending contacts</button>
+<select id="contact_id"><option value="">Select a pending contact</option></select>
+<select id="send_mode">
+  <option value="dry_run">Dry run (save locally)</option>
+  <option value="draft_for_review">Create Gmail draft</option>
+</select>
+<button id="process_contact">Create email for selected contact</button>
+<select id="draft_id"><option value="">Select a saved draft</option></select>
+<button id="send_draft">Send selected draft</button>
+<button id="show_drafts">Show selected contact drafts</button>
+<button id="gmail_authorize">Authorize Gmail</button></section>
 
 <script>
 const $ = id => document.getElementById(id);
@@ -52,6 +61,8 @@ const show = v => $('out').textContent = typeof v === 'string' ? v : JSON.string
 const csv = id => $(id).value.split(',').map(s => s.trim()).filter(Boolean);
 const FIELDS = ['email', 'company', 'role', 'recruiter_name', 'jd'];
 let source = 'manual', postUrl = '', extractedLead = null;
+let pendingContacts = new Map();
+let activeContactId = null;
 
 async function api(path, body) {
   const res = await fetch(path, body === undefined ? {} :
@@ -86,10 +97,60 @@ on('save', async () => {
   const r = await api('/leads/save', body);
   show(r);
   if (r.status === 'saved') {
+    activeContactId = String(r.contact_id);
     FIELDS.forEach(f => $(f).value = ''); source = 'manual'; postUrl = ''; extractedLead = null;
+    await refreshContacts();
+    await loadContactDrafts(activeContactId);
   }
 });
 on('lead_records', async () => show(await api('/leads/records?limit=100')));
+async function refreshContacts() {
+  const rows = await api('/contacts?status=pending&limit=500');
+  const select = $('contact_id');
+  select.replaceChildren(new Option('Select a pending contact', ''));
+  pendingContacts = new Map(rows.map(c => [String(c.id), c]));
+  for (const c of rows) {
+    select.add(new Option(`${c.id} | ${c.email} | ${c.company} | ${c.role}`, c.id));
+  }
+  return rows;
+}
+async function loadContactDrafts(id) {
+  const drafts = await api(`/contacts/${encodeURIComponent(id)}/drafts`);
+  const select = $('draft_id');
+  select.replaceChildren(new Option('Select a saved draft', ''));
+  for (const d of drafts) select.add(new Option(`${d.id} | ${d.mode} | ${d.subject}`, d.id));
+  return drafts;
+}
+on('refresh_contacts', async () => show({pending_contacts: await refreshContacts()}));
+on('process_contact', async () => {
+  const id = $('contact_id').value;
+  if (!id) return show('Select a pending contact first.');
+  activeContactId = id;
+  const mode = $('send_mode').value;
+  const result = await api(`/pipeline/run-once?contact_id=${encodeURIComponent(id)}&mode=${encodeURIComponent(mode)}`, {});
+  const drafts = await loadContactDrafts(id);
+  await refreshContacts();
+  show({pipeline: result, drafts});
+});
+on('show_drafts', async () => {
+  const id = $('contact_id').value || activeContactId;
+  if (!id) return show('Select a contact first.');
+  activeContactId = id;
+  show(await loadContactDrafts(id));
+});
+on('send_draft', async () => {
+  const id = $('draft_id').value;
+  if (!id) return show('Select a saved draft first.');
+  const contactId = activeContactId || $('contact_id').value;
+  if (!contactId) return show('Load the contact drafts first.');
+  const contact = await api(`/contacts/${encodeURIComponent(contactId)}`);
+  if (!confirm(`Send this saved email to ${contact.email} now? This sends a real email.`))
+    return show('Cancelled.');
+  const result = await api(`/pipeline/drafts/${encodeURIComponent(id)}/send`, {});
+  const drafts = await loadContactDrafts(contactId);
+  await refreshContacts();
+  show({send: result, drafts});
+});
 on('search', async () => {
   await api('/leads/search', {roles: csv('roles'), skills: csv('skills'), locations: csv('locations'),
     max_years: $('max_years').value === '' ? null : Number($('max_years').value),
@@ -100,17 +161,13 @@ on('search', async () => {
     await new Promise(r => setTimeout(r, 4000));
     st = await api('/leads/search/status');
   } while (st.running);
-  show(st);
+  const records = await api('/leads/records?limit=100');
+  const contacts = await refreshContacts();
+  show({search: st, lead_records: records, pending_contacts: contacts});
 });
 on('import', async () => show(await api('/leads/import-excel', {})));
-on('list', async () => show((await api('/contacts?status=pending&limit=500'))
-  .map(c => `${c.id}  ${c.email}  |  ${c.company}  |  ${c.role}`).join('\n') || 'No pending contacts'));
-on('draft', async () => {
-  const st = await api('/pipeline/status');
-  if (st.send_mode === 'send' && !confirm('SEND_MODE=send: this emails a real person now. Continue?'))
-    return show('Cancelled');
-  show(await api('/pipeline/run-once', {}));
-});
+on('gmail_authorize', async () => show(await api('/pipeline/gmail/authorize', {})));
+refreshContacts().catch(e => show('Could not load pending contacts: ' + e.message));
 </script>
 </body>
 </html>

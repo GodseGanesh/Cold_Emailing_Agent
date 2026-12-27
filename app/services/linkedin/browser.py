@@ -63,6 +63,25 @@ _SINGLE_FALLBACK_JS = """() => {
   return [{urn: '', text: m.innerText, links: [...m.querySelectorAll('a[href]')].map(a => a.href)}];
 }"""
 
+_CONTACT_INFO_CLICK_JS = """() => {
+  const items = [...document.querySelectorAll('button, a, [role="button"]')];
+  const item = items.find(e => /^contact info(?:rmation)?$/i.test(
+    (e.innerText || e.getAttribute('aria-label') || '').trim()
+  ));
+  if (item) item.click();
+  return !!item;
+}"""
+
+_CONTACT_INFO_READ_JS = """() => {
+  const dialog = document.querySelector('[role="dialog"]');
+  const main = document.querySelector('main');
+  const heading = [...(main || document).querySelectorAll('h1,h2,h3')]
+    .find(e => /contact info(?:rmation)?/i.test(e.innerText.trim()));
+  const root = dialog || (heading && (heading.closest('section') || heading.parentElement.parentElement));
+  if (!root) return {text: '', links: []};
+  return {text: root.innerText || '', links: [...root.querySelectorAll('a[href]')].map(a => a.href)};
+}"""
+
 _SCROLL_JS = """() => {
   window.scrollTo(0, document.body.scrollHeight);
   const m = document.querySelector('main'); if (m) m.scrollTop = m.scrollHeight;
@@ -182,13 +201,29 @@ class Browser:
             await asyncio.sleep(get_settings().linkedin_delay_seconds)
         return list(found.values())[:limit]
 
-    async def single_post(self, url: str) -> dict:
+    async def single_post(self, url: str, *, capture_screenshot: bool = True) -> dict:
         await self.goto(validate_post_url(url))
         await self.js(_POSTS_JS)  # expands "see more"
         await asyncio.sleep(1)
-        await self.capture_screenshot("single_post")
+        if capture_screenshot:
+            await self.capture_screenshot("single_post")
         posts = await self.js(_POSTS_JS) or await self.js(_SINGLE_FALLBACK_JS)
         return posts[0]
+
+    async def profile_contact_info(self, url: str) -> dict:
+        """Read only contact details exposed on a LinkedIn profile's Contact info panel."""
+        p = urlsplit((url or "").strip())
+        host = (p.hostname or "").lower()
+        if (p.scheme != "https" or not (host == "linkedin.com" or host.endswith(".linkedin.com"))
+                or not p.path.startswith("/in/")):
+            raise LinkedInError("Only LinkedIn member profile URLs can be used for contact lookup")
+        await self.goto(url)
+        await self.js(_CONTACT_INFO_CLICK_JS)
+        await asyncio.sleep(0.8)
+        details = await self.js(_CONTACT_INFO_READ_JS)
+        log.info("LinkedIn profile contact panel read: profile_path=%s chars=%s links=%s",
+                 p.path, len(details.get("text") or ""), len(details.get("links") or []))
+        return details
 
 
 def _server_params() -> StdioServerParameters:

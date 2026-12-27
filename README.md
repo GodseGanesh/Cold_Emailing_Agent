@@ -50,6 +50,31 @@ uvicorn app.main:app --reload   # http://127.0.0.1:8000/docs
 ```
 Copy your resume PDF to `docs/resume/Ganesh_Godse_Resume.pdf`.
 
+## Gmail drafts and sending
+
+Email delivery already uses the Gmail API. SMTP is not needed for this app's
+current workflow: `draft_for_review` creates a Gmail draft, and the UI's
+**Send this email** action sends the reviewed draft through Gmail. `dry_run`
+only saves a local file and never contacts Gmail.
+
+1. In Google Cloud Console, create an OAuth desktop app client and enable the
+   Gmail API for that project. Add your Google account as a test user if the
+   OAuth consent screen is in testing mode.
+2. Download the desktop OAuth client JSON and save it in the project root as
+   `credentials.json` (or change `GMAIL_CREDENTIALS_FILE` in `.env`). Keep this
+   file private and out of version control.
+3. Start the backend and click **Authorize Gmail** in the UI. Complete Google's
+   browser consent flow. The app saves the access/refresh token to `token.json`
+   (or `GMAIL_TOKEN_FILE` if configured); keep that file private too.
+4. Choose **Create Gmail draft** for a contact. Review the draft in the app and
+   in Gmail, then click **Send this email** in the app to send it. The resume PDF
+   configured by `RESUME_PDF` is attached; draft creation reports an error if
+   that file is missing.
+
+The UI reports whether the credentials file and authorized token are present.
+Gmail drafts and sends need valid Google OAuth credentials; SMTP settings are
+not currently used.
+
 ## First dry run
 ```powershell
 python -m scripts.seed_test_contacts          # 3 fake contacts

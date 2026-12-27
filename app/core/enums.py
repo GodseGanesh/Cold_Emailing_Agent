@@ -4,6 +4,7 @@ from enum import Enum
 class ContactStatus(str, Enum):
     PENDING = "pending"        # imported, waiting to be drafted
     DRAFTED = "drafted"        # email generated (dry run file or Gmail draft)
+    SENDING = "sending"        # explicit send request is in progress
     SENT = "sent"              # you sent it (or the agent did, in send mode)
     REPLIED = "replied"
     FAILED = "failed"          # see contacts.error

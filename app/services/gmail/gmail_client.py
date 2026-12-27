@@ -63,3 +63,11 @@ def send_email(*, to: str, subject: str, body: str, attachment: Path | None = No
     message = build_message(to, subject, body, attachment)
     res = _service().users().messages().send(userId="me", body=message).execute()
     return {"draft_id": None, "thread_id": res.get("threadId")}
+
+
+def send_draft(draft_id: str) -> dict:
+    """Send an existing Gmail draft, preserving its exact reviewed content and attachments."""
+    res = _service().users().drafts().send(
+        userId="me", body={"id": draft_id}
+    ).execute()
+    return {"draft_id": None, "thread_id": res.get("threadId"), "message_id": res.get("id")}
