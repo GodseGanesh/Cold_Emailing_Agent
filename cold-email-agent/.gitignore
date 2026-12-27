@@ -1,0 +1,16 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+logs/*
+!logs/.gitkeep
+!logs/dry_run/
+logs/dry_run/*
+!logs/dry_run/.gitkeep
+data/*
+!data/.gitkeep
+docs/resume/*.pdf
+credentials.json
+token.json
+.pytest_cache/
+pgdata/

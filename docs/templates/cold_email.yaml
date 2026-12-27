@@ -1,0 +1,141 @@
+# cold_email.yaml
+# Cold email boilerplate for the job-search agent. Templates use Jinja2 ({{ var }}).
+#
+# Structure (from recruiter cold-email guidance): subject -> personalised opening
+# (why this role/company) -> proof points -> ONE clear ask -> short sign-off.
+# Target: under 150 words, readable in ~20 seconds.
+#
+# Who fills what:
+#   code  = plain variable injection (no LLM)
+#   llm   = the only free-text slot (jd_hook) + choosing highlight IDs
+#   resume = exact text pulled from data/resume.yaml (never rewritten by the LLM)
+
+version: 1
+
+# ---------------------------------------------------------------- variables
+variables:
+  recruiter_name:   { source: code,   required: false, default: "Hiring Team", note: "first name only; fall back to default if unknown" }
+  company:          { source: code,   required: true,  note: "from Excel" }
+  role:             { source: code,   required: true,  note: "from Excel, e.g. GenAI Developer" }
+  jd:               { source: code,   required: false, note: "from Excel; only used as LLM input, never printed in the email" }
+  original_subject: { source: code,   required: false, note: "follow-up only: subject of the first email, for the Re: thread" }
+  jd_hook:          { source: llm,    required: true,  note: "1-2 sentences linking the JD to one resume fact (see llm_slots)" }
+  proof_1:          { source: resume, required: true,  note: "highlights[id].text, picked by the LLM" }
+  proof_2:          { source: resume, required: true }
+  proof_3:          { source: resume, required: false, note: "follow-up only" }
+  sender_name:      { source: resume, path: "basics.name" }
+  phone:            { source: resume, path: "basics.phone" }
+  linkedin:         { source: resume, path: "basics.linkedin" }
+  github:           { source: resume, path: "basics.github" }
+  current_company:  { source: resume, path: "experience[current=true].company" }
+
+# --------------------------------------------------------------- LLM slots
+llm_slots:
+  input:  [resume.yaml (highlights + skills), role, company, jd]
+  output_schema:           # force structured JSON output and parse it; do not parse free text
+    jd_hook: "string, max 30 words"
+    highlight_ids: "list of exactly 2 ids from resume.highlights"
+    subject_id: "one of the ids under `subjects`"
+  rules:
+    - "jd_hook must name one concrete need from the JD and connect it to one fact from the resume. No generic praise."
+    - "Do not write 'passionate', 'excited', 'perfect fit', 'I hope this finds you well'."
+    - "Do not mention any tool or skill that is not in resume.yaml."
+    - "highlight_ids: choose the 2 whose tags overlap most with the JD; default to intent_routing + multi_agent if the JD is empty."
+    - "No exclamation marks. Plain, direct tone."
+  fallback_jd_hook: "I build LLM applications and agentic workflows, which looks relevant to this role."
+
+# ----------------------------------------------------------------- subjects
+# Keep 36-50 characters (hard max 60) so it is not cut off on mobile.
+# Put role and name early; never "Job Inquiry".
+subjects:
+  - id: role_name
+    template: "{{ role }} - Ganesh Godse (LLM/Agentic AI)"
+  - id: role_application
+    template: "{{ role }} application - Ganesh Godse"
+  - id: skills_first
+    template: "{{ role }} - LLM, RAG & agents experience"
+  - id: general
+    template: "AI Engineer - LLM apps & agentic workflows"
+  - id: follow_up
+    template: "Re: {{ original_subject }}"
+
+# ------------------------------------------------------------------- bodies
+bodies:
+
+  # A) You know the role (best reply rate: use whenever a role/JD exists)
+  role_specific:
+    use_when: "JD is present in Excel (a confirmed opening)"
+    subject_ids: [role_name, role_application, skills_first]
+    template: |
+      Hi {{ recruiter_name }},
+
+      I saw the {{ role }} opening at {{ company }}. {{ jd_hook }}
+
+      Two things from my work that are relevant:
+      - I {{ proof_1 }}
+      - I {{ proof_2 }}
+
+      I'm an AI Engineer with 2+ years of experience in LLM applications and agentic workflows, currently at {{ current_company }}. My resume is attached. Would you be open to a quick call this week? If you're not the right person, a pointer to who is would help a lot.
+
+      Thanks,
+      {{ sender_name }}
+      {{ phone }} | {{ linkedin }} | {{ github }}
+
+  # B) No specific opening known
+  general_interest:
+    use_when: "JD is empty (no confirmed opening); sent as general interest"
+    subject_ids: [general]
+    template: |
+      Hi {{ recruiter_name }},
+
+      I'm an AI Engineer with 2+ years of experience building LLM applications and agentic workflows, and I'm exploring {{ role }} opportunities at {{ company }}.
+
+      Two things from my work:
+      - I {{ proof_1 }}
+      - I {{ proof_2 }}
+
+      My resume is attached. If there is an opening that fits, I'd welcome a quick call. If not, a pointer to the right person would help a lot.
+
+      Thanks,
+      {{ sender_name }}
+      {{ phone }} | {{ linkedin }} | {{ github }}
+
+  # C) Follow-up: same thread, no reply after the wait period
+  follow_up:
+    use_when: "no reply after 5-7 days; send in the SAME thread; max 2 follow-ups"
+    subject_ids: [follow_up]
+    template: |
+      Hi {{ recruiter_name }},
+
+      Just following up on my note about the {{ role }} role at {{ company }}. One more relevant piece of work: I {{ proof_3 }}.
+
+      Happy to share more or answer any questions. Thanks for your time.
+
+      {{ sender_name }}
+      {{ phone }} | {{ linkedin }}
+
+# --------------------------------------------------------------- validation
+# Run these in code after rendering; block the draft if any fail.
+validation:
+  body_max_words: 150          # follow_up: 80
+  subject_target_chars: [36, 50]
+  subject_max_chars: 60
+  must:
+    - "no unresolved '{{' or '}}' left in subject or body"
+    - "recipient is a syntactically valid email"
+    - "resume PDF attached"
+    - "both highlight_ids exist in resume.yaml highlights"
+    - "every metric in the body (numbers with ~) appears in resume.yaml"
+  must_not:
+    - "exclamation marks"
+    - "banned phrases: 'hope this email finds you well', 'passionate', 'excited to apply', 'to whom it may concern', 'dear sir'"
+    - "the JD text pasted into the email"
+    - "more than one call to action (one ask + one fallback pointer is fine)"
+  on_fail: "mark row status=failed with the reason; never send or draft a failed email"
+
+# ----------------------------------------------------------------- sending
+sending:
+  mode: draft_for_review         # draft_for_review | dry_run | send  (start with dry_run on 2-3 rows)
+  attach: ["docs/resume/Ganesh_Godse_Resume.pdf"]
+  follow_up_after_days: [5, 7]   # first and second follow-up, same thread
+  max_follow_ups: 2
