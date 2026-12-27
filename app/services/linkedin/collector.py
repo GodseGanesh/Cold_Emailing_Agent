@@ -36,6 +36,9 @@ def load_search_config(roles: list[str] | None = None, max_years: int | None = N
 def collect(cfg: SearchConfig, max_posts: int) -> dict:
     skills = resume_skills()
     counts = {"seen": 0, "saved": 0, "review": 0, "duplicate": 0, "error": 0, "skipped": {}}
+    log.info("LinkedIn collection started roles=%s max_posts=%s screenshot_dir=%s",
+             [role.name for role in cfg.roles], max_posts,
+             get_settings().resolve(get_settings().linkedin_debug_dir))
 
     async def task(browser):
         per_role = max(1, max_posts // len(cfg.roles))
@@ -46,18 +49,32 @@ def collect(cfg: SearchConfig, max_posts: int) -> dict:
                 url = search_url(query, cfg.date_posted, cfg.sort_by)
                 for raw in await browser.search(url, per_role):
                     counts["seen"] += 1
-                    lead, reason = parser.build_lead(raw, query=query, role_phrases=role.phrases,
-                                                     role_name=role.name, cfg=cfg, skills=skills)
-                    if lead and not lead.has_email:
-                        lead, reason = None, "no_email"
-                    if not lead:
-                        counts["skipped"][reason] = counts["skipped"].get(reason, 0) + 1
-                        continue
-                    if lead.needs_review:  # unsure company: never queue it for emailing
-                        lead.company = ""
-                    counts[save_lead(lead)["status"]] += 1
+                    post_ref = raw.get("urn") or (raw.get("text") or "")[:80]
+                    try:
+                        lead, reason = parser.build_lead(raw, query=query, role_phrases=role.phrases,
+                                                         role_name=role.name, cfg=cfg, skills=skills)
+                        if lead and not lead.has_email:
+                            lead, reason = None, "no_email"
+                        if not lead:
+                            counts["skipped"][reason] = counts["skipped"].get(reason, 0) + 1
+                            log.info("LinkedIn post skipped ref=%s reason=%s", post_ref, reason)
+                            continue
+                        if lead.needs_review:  # unsure company: never queue it for emailing
+                            lead.company = ""
+                        result = save_lead(lead)
+                        status = result.get("status", "error")
+                        counts[status if status in counts else "error"] += 1
+                        if status == "error":
+                            log.error("LinkedIn post storage failed ref=%s message=%s", post_ref,
+                                      result.get("message", "No storage error message returned"))
+                        else:
+                            log.info("LinkedIn post processed ref=%s status=%s", post_ref, status)
+                    except Exception:
+                        counts["error"] += 1
+                        log.exception("LinkedIn post processing failed ref=%s", post_ref)
 
     run_in_browser(task)
+    log.info("LinkedIn collection finished counts=%s", counts)
     return counts
 
 
@@ -73,7 +90,7 @@ def start_search(cfg: SearchConfig, max_posts: int) -> bool:
         try:
             _state["result"] = collect(cfg, max_posts)
         except Exception as exc:
-            log.exception("LinkedIn search failed")
+            log.exception("LinkedIn search failed; partial result=%s", _state.get("result"))
             _state["error"] = str(exc)
         finally:
             _state["running"] = False

@@ -60,6 +60,8 @@ class Settings(BaseSettings):
     linkedin_delay_seconds: float = Field(5, ge=2)
     linkedin_manual_wait_seconds: int = Field(180, ge=30)
     chrome_devtools_mcp_package: str = "chrome-devtools-mcp@1.16.0"
+    linkedin_debug_dir: Path = Path("logs/linkedin")
+    linkedin_capture_screenshots: bool = True
 
     # Data source and Gmail
     leads_excel: Path = Path("data/contacts.xlsx")

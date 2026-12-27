@@ -13,6 +13,8 @@ import re
 import shutil
 import sys
 import threading
+import time
+from datetime import datetime
 from urllib.parse import quote, urlsplit
 
 from mcp import ClientSession, StdioServerParameters
@@ -96,10 +98,19 @@ class Browser:
         self.page_id = 1
 
     async def _call(self, tool: str, args: dict) -> str:
-        res = await self.session.call_tool(tool, args)
+        started = time.monotonic()
+        log.debug("Chrome DevTools MCP call started: %s", tool)
+        try:
+            res = await self.session.call_tool(tool, args)
+        except Exception:
+            log.exception("Chrome DevTools MCP call raised: %s", tool)
+            raise
         text = "\n".join(getattr(c, "text", "") for c in res.content)
         if res.is_error:
+            log.error("Chrome DevTools MCP call failed: %s (%d chars)", tool, len(text))
             raise LinkedInError(f"{tool} failed: {text[:300]}")
+        log.debug("Chrome DevTools MCP call finished: %s elapsed_ms=%d", tool,
+                  int((time.monotonic() - started) * 1000))
         return text
 
     async def select_page(self) -> None:
@@ -117,6 +128,21 @@ class Browser:
     async def goto(self, url: str) -> None:
         await self._call("navigate_page", {"pageId": self.page_id, "type": "url", "url": url})
         await asyncio.sleep(get_settings().linkedin_delay_seconds)
+
+    async def capture_screenshot(self, label: str) -> None:
+        """Save a best-effort screenshot without allowing diagnostics to break collection."""
+        s = get_settings()
+        if not s.linkedin_capture_screenshots:
+            return
+        safe_label = re.sub(r"[^A-Za-z0-9_-]+", "_", label).strip("_")[:60] or "page"
+        try:
+            out_dir = s.resolve(s.linkedin_debug_dir)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            path = out_dir / f"{datetime.now():%Y%m%d_%H%M%S_%f}_{safe_label}.png"
+            await self._call("take_screenshot", {"pageId": self.page_id, "filePath": str(path)})
+            log.info("LinkedIn screenshot captured: %s", path)
+        except Exception:
+            log.exception("Could not capture LinkedIn screenshot for %s", safe_label)
 
     async def logged_in(self) -> bool:
         st = await self.js(_STATE_JS)
@@ -146,8 +172,11 @@ class Browser:
         stale = 0
         while len(found) < limit and stale < 3:
             before = len(found)
-            for post in await self.js(_POSTS_JS):
+            posts = await self.js(_POSTS_JS)
+            await self.capture_screenshot(f"search_batch_{stale + 1}")
+            for post in posts:
                 found[post["urn"] or post["text"][:200]] = post
+            log.info("LinkedIn search batch: page=%s posts=%s total_unique=%s", url, len(posts), len(found))
             stale = stale + 1 if len(found) == before else 0
             await self.js(_SCROLL_JS)
             await asyncio.sleep(get_settings().linkedin_delay_seconds)
@@ -157,6 +186,7 @@ class Browser:
         await self.goto(validate_post_url(url))
         await self.js(_POSTS_JS)  # expands "see more"
         await asyncio.sleep(1)
+        await self.capture_screenshot("single_post")
         posts = await self.js(_POSTS_JS) or await self.js(_SINGLE_FALLBACK_JS)
         return posts[0]
 
@@ -170,6 +200,10 @@ def _server_params() -> StdioServerParameters:
     profile.mkdir(parents=True, exist_ok=True)
     args = ["-y", s.chrome_devtools_mcp_package, "--no-usage-statistics",
             "--no-performance-crux", f"--userDataDir={profile}"]
+    if s.linkedin_capture_screenshots:
+        debug_dir = s.resolve(s.linkedin_debug_dir)
+        debug_dir.mkdir(parents=True, exist_ok=True)
+        args.append(f"--filesystemRoot={debug_dir}")
     if s.linkedin_headless:
         args.append("--headless")
     return StdioServerParameters(command=npx, args=args)
@@ -189,6 +223,11 @@ def run_in_browser(task):
                     result = await task(browser)
                 except Exception as exc:  # raise outside the MCP task group
                     error = exc
+                    log.exception("LinkedIn browser run failed")
+                    try:
+                        await browser.capture_screenshot("browser_error")
+                    except Exception:
+                        log.exception("Could not capture browser error screenshot")
         if error:
             raise error
         return result
