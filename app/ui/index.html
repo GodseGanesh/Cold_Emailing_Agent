@@ -19,6 +19,7 @@ pre{white-space:pre-wrap;border:1px solid #8886;border-radius:8px;padding:10px;m
 <pre id="out">Ready.</pre>
 
 <section><h2>1. Paste a LinkedIn post or link</h2>
+<small>Extraction is stored in lead records immediately. Save a contact after reviewing its fields.</small>
 <input id="url" placeholder="https://www.linkedin.com/posts/...">
 <textarea id="text" placeholder="...or paste the full post here"></textarea>
 <button id="extract">Extract</button></section>
@@ -37,7 +38,8 @@ pre{white-space:pre-wrap;border:1px solid #8886;border-radius:8px;padding:10px;m
 <input id="locations" placeholder="Locations, comma separated">
 <input id="max_years" type="number" min="0" placeholder="Max years of experience required">
 <input id="max_posts" type="number" min="1" max="100" value="30">
-<button id="search">Start search</button></section>
+<button id="search">Start search</button>
+<button id="lead_records">Show stored lead records</button></section>
 
 <section><h2>4. Email agent</h2>
 <button id="import">Import Excel rows</button>
@@ -49,7 +51,7 @@ const $ = id => document.getElementById(id);
 const show = v => $('out').textContent = typeof v === 'string' ? v : JSON.stringify(v, null, 2);
 const csv = id => $(id).value.split(',').map(s => s.trim()).filter(Boolean);
 const FIELDS = ['email', 'company', 'role', 'recruiter_name', 'jd'];
-let source = 'manual', postUrl = '';
+let source = 'manual', postUrl = '', extractedLead = null;
 
 async function api(path, body) {
   const res = await fetch(path, body === undefined ? {} :
@@ -67,21 +69,27 @@ function on(id, fn) {
 }
 on('extract', async () => {
   const lead = await api('/leads/extract', {url: $('url').value, text: $('text').value});
+  extractedLead = lead;
   $('email').value = lead.emails[0] || '';
   $('company').value = lead.company;
   $('role').value = lead.matched_role;
   $('recruiter_name').value = lead.recruiter_name;
   $('jd').value = lead.jd;
   source = lead.source; postUrl = lead.post_url;
-  show(lead.warnings.length ? 'Check before saving: ' + lead.warnings.join('; ') : 'Extracted. Check and save.');
+  show(lead.warnings.length
+    ? 'Lead record stored. Check before saving: ' + lead.warnings.join('; ')
+    : 'Lead record stored. Check the fields, then save to contacts.');
 });
 on('save', async () => {
-  const body = {source, post_url: postUrl};
+  const body = {source, post_url: postUrl, lead_snapshot: extractedLead};
   FIELDS.forEach(f => body[f] = $(f).value.trim());
   const r = await api('/leads/save', body);
   show(r);
-  if (r.status === 'saved') { FIELDS.forEach(f => $(f).value = ''); source = 'manual'; postUrl = ''; }
+  if (r.status === 'saved') {
+    FIELDS.forEach(f => $(f).value = ''); source = 'manual'; postUrl = ''; extractedLead = null;
+  }
 });
+on('lead_records', async () => show(await api('/leads/records?limit=100')));
 on('search', async () => {
   await api('/leads/search', {roles: csv('roles'), skills: csv('skills'), locations: csv('locations'),
     max_years: $('max_years').value === '' ? null : Number($('max_years').value),

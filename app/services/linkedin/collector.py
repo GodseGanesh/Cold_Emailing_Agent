@@ -7,7 +7,7 @@ import threading
 import yaml
 
 from app.core.config import get_settings
-from app.services.ingestion.store import save_lead
+from app.services.ingestion.store import record_skipped_post, save_lead
 from app.services.linkedin import parser
 from app.services.linkedin.browser import run_in_browser, search_url
 from app.services.linkedin.extractor import resume_skills
@@ -23,7 +23,16 @@ def load_search_config(roles: list[str] | None = None, max_years: int | None = N
     path = get_settings().resolve(get_settings().linkedin_search_yaml)
     cfg = SearchConfig(**yaml.safe_load(path.read_text(encoding="utf-8")))
     if roles:
-        cfg.roles = [RoleSpec(name=r) for r in roles]
+        known = {phrase.casefold(): role for role in cfg.roles for phrase in role.phrases}
+        selected = []
+        for value in roles:
+            parts = [part.strip() for part in value.split("|") if part.strip()]
+            if not parts:
+                continue
+            selected.append(RoleSpec(name=parts[0], aliases=parts[1:])
+                            if len(parts) > 1 else known.get(parts[0].casefold(), RoleSpec(name=parts[0])))
+        if selected:
+            cfg.roles = selected
     if max_years is not None:
         cfg.max_required_years = max_years
     if skills:
@@ -41,34 +50,57 @@ def collect(cfg: SearchConfig, max_posts: int) -> dict:
              get_settings().resolve(get_settings().linkedin_debug_dir))
 
     async def task(browser):
-        per_role = max(1, max_posts // len(cfg.roles))
-        for role in cfg.roles:
-            phrases = role.phrases if cfg.search_aliases else [role.name]
-            for phrase in phrases:
-                query = f"hiring {phrase}"
+        role_budgets = [max_posts // len(cfg.roles) + (i < max_posts % len(cfg.roles))
+                        for i in range(len(cfg.roles))]
+        for role, role_budget in zip(cfg.roles, role_budgets):
+            if role_budget <= 0:
+                continue
+            titles = role.phrases if cfg.search_aliases else [role.name]
+            title_budgets = [role_budget // len(titles) + (i < role_budget % len(titles))
+                             for i in range(len(titles))]
+            seen_for_role: set[str] = set()
+            for title, title_budget in zip(titles, title_budgets):
+                if title_budget <= 0:
+                    continue
+                query = f"hiring {title}" if cfg.require_hiring_phrase else title
                 url = search_url(query, cfg.date_posted, cfg.sort_by)
-                for raw in await browser.search(url, per_role):
+                log.info("LinkedIn query for %s: %s candidate_limit=%s", role.name, query, title_budget)
+                for raw in await browser.search(url, title_budget):
+                    identity = raw.get("urn") or (raw.get("text") or "")[:300]
+                    if identity in seen_for_role:
+                        continue
+                    seen_for_role.add(identity)
                     counts["seen"] += 1
                     post_ref = raw.get("urn") or (raw.get("text") or "")[:80]
                     try:
                         lead, reason = parser.build_lead(raw, query=query, role_phrases=role.phrases,
                                                          role_name=role.name, cfg=cfg, skills=skills)
-                        if lead and not lead.has_email:
-                            lead, reason = None, "no_email"
                         if not lead:
+                            record_id = record_skipped_post(raw, query=query, reason=reason)
                             counts["skipped"][reason] = counts["skipped"].get(reason, 0) + 1
-                            log.info("LinkedIn post skipped ref=%s reason=%s", post_ref, reason)
+                            parser.record_rejected_post(raw, reason=reason, query=query, role_name=role.name)
+                            log.info(
+                                "LinkedIn post persisted as skipped: lead_record_id=%s ref=%s reason=%s",
+                                record_id, post_ref, reason,
+                            )
                             continue
+                        extracted_lead = lead.model_copy(deep=True)
                         if lead.needs_review:  # unsure company: never queue it for emailing
                             lead.company = ""
-                        result = save_lead(lead)
+                        result = save_lead(lead, extracted_lead=extracted_lead)
                         status = result.get("status", "error")
                         counts[status if status in counts else "error"] += 1
                         if status == "error":
-                            log.error("LinkedIn post storage failed ref=%s message=%s", post_ref,
-                                      result.get("message", "No storage error message returned"))
+                            log.error(
+                                "LinkedIn post storage failed ref=%s lead_record_id=%s message=%s",
+                                post_ref, result.get("lead_record_id"),
+                                result.get("message", "No storage error message returned"),
+                            )
                         else:
-                            log.info("LinkedIn post processed ref=%s status=%s", post_ref, status)
+                            log.info(
+                                "LinkedIn post processed ref=%s status=%s lead_record_id=%s contact_id=%s",
+                                post_ref, status, result.get("lead_record_id"), result.get("contact_id"),
+                            )
                     except Exception:
                         counts["error"] += 1
                         log.exception("LinkedIn post processing failed ref=%s", post_ref)

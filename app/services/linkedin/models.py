@@ -20,6 +20,11 @@ class SearchConfig(BaseModel):
     search_aliases: bool = False
     require_hiring_phrase: bool = True
     require_role_match: bool = True
+    require_contact_signal: bool = True
+    contact_phrases: list[str] = Field(default_factory=lambda: [
+        "email", "e-mail", "contact", "reach out", "dm me", "message me",
+        "send your resume", "send your cv", "apply here",
+    ])
     location_keywords: list[str] = Field(default_factory=list)
     max_required_years: int | None = 5      # drop posts whose minimum required experience is above this
     min_skill_matches: int = 0              # drop posts mentioning fewer of your skills than this
@@ -40,8 +45,12 @@ class Lead(BaseModel):
     company: str = ""
     company_source: str = ""          # author_page | headline | body | ""
     matched_role: str = ""
+    location: str = ""
     query: str = ""
     emails: list[str] = Field(default_factory=list)
+    contact_links: list[str] = Field(default_factory=list)
+    raw_text: str = ""
+    raw_links: list[str] = Field(default_factory=list)
     jd: str = ""
     needs_review: bool = False        # company missing/low-confidence
     source: str = "linkedin_search"   # linkedin_search | linkedin_post_url | linkedin_post_paste | manual

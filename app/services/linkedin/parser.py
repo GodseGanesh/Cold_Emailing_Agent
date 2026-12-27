@@ -6,13 +6,18 @@ everything else (author, headline, company, emails, hiring/role match) is derive
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import re
+import threading
+from datetime import datetime, timezone
 from urllib.parse import urlsplit, urlunsplit
 
+from app.core.config import get_settings
 from app.services.linkedin.models import Lead, SearchConfig
 
 log = logging.getLogger(__name__)
+_debug_lock = threading.Lock()
 
 # ----------------------------------------------------------------------------- emails
 _AT = re.compile(r"\s*[\[\(\{]\s*at\s*[\]\)\}]\s*", re.I)
@@ -182,6 +187,40 @@ def pick_links(urn: str, links: list[str]) -> tuple[str, str]:
     return post_url, author_url
 
 
+def extract_contact_links(links: list[str]) -> list[str]:
+    """Keep external HTTP links that may be application or contact destinations."""
+    found: dict[str, None] = {}
+    for link in links:
+        try:
+            p = urlsplit(link)
+        except ValueError:
+            continue
+        if p.scheme in {"http", "https"} and p.hostname and not (
+            p.hostname.lower() == "linkedin.com" or p.hostname.lower().endswith(".linkedin.com")
+        ):
+            found.setdefault(link)
+    return list(found)
+
+
+def record_rejected_post(raw: dict, *, reason: str, query: str, role_name: str) -> None:
+    """Write rejected post text locally for parser tuning; never put it in app.log."""
+    s = get_settings()
+    if not s.linkedin_capture_rejected_posts or reason != "role_not_mentioned":
+        return
+    path = s.resolve(s.linkedin_debug_dir) / "rejected_posts.jsonl"
+    entry = {"captured_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+             "reason": reason, "role": role_name, "query": query,
+             "urn": raw.get("urn", ""), "text": raw.get("text", ""),
+             "links": raw.get("links", [])}
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with _debug_lock, path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        log.info("Rejected post diagnostic saved: %s", path)
+    except OSError:
+        log.exception("Could not write rejected post diagnostic")
+
+
 def make_post_id(urn: str, text: str) -> str:
     return urn if urn else hashlib.sha1((text or "")[:300].encode("utf-8")).hexdigest()[:16]
 
@@ -213,6 +252,13 @@ def build_lead(raw: dict, *, query: str, role_phrases: list[str], role_name: str
         return None, "skills_mismatch"
 
     post_url, author_url = pick_links(raw.get("urn", ""), raw.get("links") or [])
+    contact_links = extract_contact_links(raw.get("links") or [])
+    emails = extract_emails("\n".join([body, *(raw.get("links") or [])]))
+    contact_mentioned = any(p.lower() in body.lower() for p in cfg.contact_phrases)
+    if cfg.require_contact_signal and not emails and not (
+        contact_mentioned and (author_url or contact_links)
+    ):
+        return None, "no_contact_details"
     company, source = extract_company(headline, body, name, author_url)
     is_person = "/in/" in author_url
     return Lead(
@@ -226,7 +272,10 @@ def build_lead(raw: dict, *, query: str, role_phrases: list[str], role_name: str
         company_source=source,
         matched_role=role_name,
         query=query,
-        emails=extract_emails(body),
+        emails=emails,
+        contact_links=contact_links,
+        raw_text=text,
+        raw_links=list(raw.get("links") or []),
         jd=body[:MAX_JD_CHARS],
         needs_review=source not in ("author_page", "headline"),
         exp_min=exp_min, exp_max=exp_max, skill_matches=matches, match_score=len(matches),

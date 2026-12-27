@@ -62,6 +62,7 @@ class Settings(BaseSettings):
     chrome_devtools_mcp_package: str = "chrome-devtools-mcp@1.16.0"
     linkedin_debug_dir: Path = Path("logs/linkedin")
     linkedin_capture_screenshots: bool = True
+    linkedin_capture_rejected_posts: bool = True
 
     # Data source and Gmail
     leads_excel: Path = Path("data/contacts.xlsx")

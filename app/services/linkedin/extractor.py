@@ -41,7 +41,8 @@ def _llm_fields(text: str) -> PostFields:
 
 
 def lead_from_text(text: str, *, source: str, post_url: str = "",
-                   headline: str = "", author: str = "", author_url: str = "") -> Lead:
+                   headline: str = "", author: str = "", author_url: str = "",
+                   raw_text: str | None = None, raw_links: list[str] | None = None) -> Lead:
     body = "\n".join(parser.clean_lines(parser.cut_at_action_bar(text)))
     ai = _llm_fields(body)
     company, how = parser.extract_company(headline, body, author, author_url)
@@ -63,9 +64,12 @@ def lead_from_text(text: str, *, source: str, post_url: str = "",
         warnings.append("Several emails found; the first one is used")
     return Lead(
         post_id=parser.make_post_id("", post_url or body), post_url=post_url, source=source,
+        author_name=author, author_profile_url=author_url, author_headline=headline,
         company=company, company_source=how, matched_role=role,
+        location=ai.location,
         recruiter_name=ai.recruiter_name or (author if "/in/" in author_url else ""),
-        emails=emails, jd=body[:parser.MAX_JD_CHARS], exp_min=exp_min, exp_max=exp_max,
+        emails=emails, raw_text=raw_text if raw_text is not None else text,
+        raw_links=raw_links or [], jd=body[:parser.MAX_JD_CHARS], exp_min=exp_min, exp_max=exp_max,
         skill_matches=skills, match_score=len(skills), warnings=warnings,
         needs_review=bool(warnings),
     )
@@ -83,4 +87,5 @@ def lead_from_url(url: str) -> Lead:
         body = raw["text"]
     _, author_url = parser.pick_links(raw.get("urn", ""), raw.get("links") or [])
     return lead_from_text(body, source="linkedin_post_url", post_url=url,
-                          headline=headline, author=name, author_url=author_url)
+                          headline=headline, author=name, author_url=author_url,
+                          raw_text=raw["text"], raw_links=raw.get("links") or [])

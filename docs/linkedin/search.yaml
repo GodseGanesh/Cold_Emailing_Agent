@@ -1,15 +1,17 @@
 # LinkedIn search agent. The UI can override roles, skills, locations and max years.
 date_posted: past-week        # past-24h | past-week | past-month
 sort_by: date_posted
-search_aliases: false
+search_aliases: true
 require_hiring_phrase: true
 require_role_match: true
+require_contact_signal: true
+contact_phrases: [email, e-mail, contact, "reach out", "DM me", "message me", "send your resume", "send your CV", "apply here"]
 location_keywords: []         # e.g. [pune, mumbai, remote]; empty = anywhere
 max_required_years: 3         # skip posts asking for more than this minimum
-min_skill_matches: 1          # skills are read from docs/resume/resume.yaml
+min_skill_matches: 0          # skills can be used as a filter when needed
 extra_skills: []
-hiring_phrases: [hiring, looking for, opening, vacancy]
+hiring_phrases: [hiring, "looking for", opening, vacancy]
 roles:
-  - {name: "GenAI Developer", aliases: ["Generative AI Developer", "Gen AI Engineer"]}
-  - {name: "AI Engineer", aliases: ["AI Developer"]}
-  - {name: "LLM Engineer", aliases: ["Agentic AI Engineer"]}
+  - {name: "GenAI Developer", aliases: ["Generative AI Developer", "Gen AI Engineer", "GenAI Engineer", "Generative AI Engineer"]}
+  - {name: "AI Engineer", aliases: ["AI Developer", "Artificial Intelligence Engineer", "AI/ML Engineer"]}
+  - {name: "LLM Engineer", aliases: ["Agentic AI Engineer", "LLM Developer", "AI Agent Engineer"]}

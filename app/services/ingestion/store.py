@@ -1,4 +1,4 @@
-"""One save path for every source: Excel (your data source) + the `contacts` table."""
+"""Persist full lead sources separately from eligible email-pipeline contacts."""
 from __future__ import annotations
 
 import logging
@@ -12,15 +12,15 @@ from sqlalchemy import select
 
 from app.core.config import get_settings
 from app.db.session import session_scope
-from app.models import Contact
+from app.models import Contact, LeadRecord
 from app.services.linkedin.models import Lead
-from app.services.linkedin.parser import EMAIL_RE
+from app.services.linkedin.parser import EMAIL_RE, make_post_id, pick_links
 
 log = logging.getLogger(__name__)
 _lock = threading.Lock()
 
 COLUMNS = ["email", "recruiter_name", "company", "role", "jd", "source", "post_url", "post_id",
-           "exp_min", "exp_max", "skills", "other_emails", "added_at"]
+           "author_profile_url", "contact_links", "exp_min", "exp_max", "skills", "other_emails", "added_at"]
 
 
 def excel_path() -> Path:
@@ -64,30 +64,153 @@ def _append(sheet: str, row: dict) -> str:
         return "Excel file is open. Close it and save again"
 
 
-def save_lead(lead: Lead) -> dict:
-    """status: saved | duplicate | review (missing email/company/role) | error."""
+def _upsert_record(
+    db,
+    lead: Lead,
+    *,
+    status: str,
+    skip_reason: str | None = None,
+    reviewed_data: dict | None = None,
+    contact_id: int | None = None,
+    preserve_terminal: bool = False,
+    preserve_existing_data: bool = False,
+) -> LeadRecord:
+    record = db.scalar(select(LeadRecord).where(LeadRecord.post_id == lead.post_id))
+    if record is None:
+        record = LeadRecord(post_id=lead.post_id, source=lead.source, status=status)
+        db.add(record)
+
+    terminal_record = preserve_terminal and record.status in {"review", "saved", "duplicate"}
+    record.source = lead.source
+    record.post_url = lead.post_url or None
+    record.query = lead.query or None
+    record.raw_text = lead.raw_text or lead.jd or None
+    record.raw_links = lead.raw_links or None
+    if not terminal_record and not (preserve_existing_data and record.extracted_data is not None):
+        record.extracted_data = lead.model_dump(mode="json")
+    if not terminal_record:
+        record.skip_reason = skip_reason
+        record.status = status
+    if reviewed_data is not None:
+        record.reviewed_data = reviewed_data
+    if contact_id is not None:
+        record.contact_id = contact_id
+    return record
+
+
+def record_lead_preview(lead: Lead) -> int:
+    """Persist an extraction immediately, before the user decides whether to save a contact."""
+    with _lock:
+        with session_scope() as db:
+            record = _upsert_record(db, lead, status="preview", preserve_terminal=True)
+            db.flush()
+            return record.id
+
+
+def record_skipped_post(raw: dict, *, query: str, reason: str) -> int:
+    """Keep rejected search posts too, with raw text, links, and the filter reason."""
+    text = raw.get("text") or ""
+    links = list(raw.get("links") or [])
+    urn = raw.get("urn") or ""
+    post_url, author_url = pick_links(urn, links)
+    lead = Lead(
+        post_id=make_post_id(urn, text), source="linkedin_search", query=query,
+        post_url=post_url, author_profile_url=author_url, raw_text=text, raw_links=links,
+    )
+    with _lock:
+        with session_scope() as db:
+            record = _upsert_record(db, lead, status="skipped", skip_reason=reason,
+                                    preserve_terminal=True, preserve_existing_data=True)
+            db.flush()
+            return record.id
+
+
+def save_lead(lead: Lead, *, extracted_lead: Lead | None = None) -> dict:
+    """Save a source record always; create a pipeline contact only when fields are valid."""
+    snapshot = extracted_lead or lead
+    # Commit source data first so a later Excel/database error cannot erase the extraction.
+    record_id = record_lead_preview(snapshot)
     email = lead.primary_email.strip().lower()
     company, role = lead.company.strip(), lead.matched_role.strip()
+    valid_email = bool(email and EMAIL_RE.fullmatch(email))
     row = {
         "email": email, "recruiter_name": lead.recruiter_name, "company": company, "role": role,
         "jd": lead.jd, "source": lead.source, "post_url": lead.post_url, "post_id": lead.post_id,
+        "author_profile_url": lead.author_profile_url,
+        "contact_links": ", ".join(lead.contact_links),
         "exp_min": lead.exp_min, "exp_max": lead.exp_max,
         "skills": ", ".join(lead.skill_matches), "other_emails": ", ".join(lead.emails[1:]),
         "added_at": datetime.now().isoformat(timespec="seconds"),
     }
+    reviewed_data = {
+        "email": email, "company": company, "role": role,
+        "recruiter_name": lead.recruiter_name, "jd": lead.jd,
+    }
+
     with _lock:
-        if not (email and EMAIL_RE.fullmatch(email) and company and role):
+        if not (valid_email and company and role):
             res = _append("Review", row)
             status = {"ok": "review", "duplicate": "duplicate"}.get(res, "error")
-            return {"status": status, "message": "" if status != "error" else res}
+            message = (
+                "Saved to the Excel Review sheet and lead_records. A valid email, company, "
+                "and role are required before adding a row to contacts."
+                if status == "review" else
+                "This post is already in Excel Review; the lead record remains in lead_records."
+                if status == "duplicate" else res
+            )
+            if status == "error":
+                log.error("Could not save lead to Excel Review: %s", res)
+            else:
+                log.warning(
+                    "Lead saved for review: lead_record_id=%s contacts_db=not_inserted "
+                    "email_valid=%s company_present=%s role_present=%s",
+                    record_id, valid_email, bool(company), bool(role),
+                )
+            with session_scope() as db:
+                _upsert_record(db, snapshot, status="review", reviewed_data=reviewed_data)
+            return {"status": status, "message": message, "lead_record_id": record_id}
 
         res = _append("Contacts", row)
         if res not in ("ok", "duplicate"):
-            return {"status": "error", "message": res}
-        with session_scope() as db:
-            if db.scalar(select(Contact.id).where(Contact.email == email)):
-                return {"status": "duplicate", "message": "This email is already a contact"}
-            db.add(Contact(email=email, company=company[:200], role=role[:200],
-                           recruiter_name=lead.recruiter_name[:200] or None, jd=lead.jd or None))
-    log.info("Saved contact %s (%s) from %s", email, company, lead.source)
-    return {"status": "saved", "message": ""}
+            log.error("Lead stored in lead_records id=%s; Excel Contacts write failed: %s", record_id, res)
+            return {"status": "error", "message": res, "lead_record_id": record_id}
+
+        try:
+            with session_scope() as db:
+                contact = db.scalar(select(Contact).where(Contact.email == email))
+                if contact is not None:
+                    _upsert_record(db, snapshot, status="duplicate", reviewed_data=reviewed_data,
+                                   contact_id=contact.id)
+                    log.info(
+                        "Lead record linked to existing contact: lead_record_id=%s contact_id=%s",
+                        record_id, contact.id,
+                    )
+                    return {
+                        "status": "duplicate",
+                        "message": "This email already exists in contacts; the source post is preserved in lead_records.",
+                        "lead_record_id": record_id,
+                    }
+                contact = Contact(email=email, company=company[:200], role=role[:200],
+                                  recruiter_name=lead.recruiter_name[:200] or None,
+                                  jd=lead.jd or None)
+                db.add(contact)
+                db.flush()
+                _upsert_record(db, snapshot, status="saved", reviewed_data=reviewed_data,
+                               contact_id=contact.id)
+        except Exception:
+            log.exception(
+                "Lead record %s is preserved; contacts database insert failed after Excel write",
+                record_id,
+            )
+            raise
+
+    log.info(
+        "Lead saved: lead_record_id=%s contact_id=%s Excel=Contacts database=contacts source=%s",
+        record_id, contact.id, lead.source,
+    )
+    return {
+        "status": "saved",
+        "message": "Full source saved to lead_records; recipient saved to Excel Contacts and contacts table.",
+        "lead_record_id": record_id,
+        "contact_id": contact.id,
+    }
